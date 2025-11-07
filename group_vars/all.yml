@@ -1,0 +1,4 @@
+---
+k8s_version: "v1.30"     # kênh repo pkgs.k8s.io (có thể đổi v1.29, v1.31...)
+pod_network_cidr: "192.168.0.0/16"   # Calico default
+use_docker_repo_for_containerd: false  # true nếu muốn lấy containerd.io từ Docker repo

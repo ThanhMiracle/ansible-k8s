@@ -1,0 +1,215 @@
+---
+- name: Prepare all nodes (OS prereqs, containerd, kube binaries)
+  hosts: k8s
+  become: true
+  vars:
+    kubernetes_repo_release_key: "https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/Release.key"
+    kubernetes_repo_list_line: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/ /"
+  tasks:
+    - name: Disable swap now
+      ansible.builtin.command: swapoff -a
+      when: ansible_swaptotal_mb | default(0) | int > 0
+      changed_when: false
+
+    - name: Ensure swap is disabled permanently
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^\s*([^#]\S+)\s+\S+\s+swap\s+'
+        replace: '# \1 swap disabled by Ansible'
+
+    - name: Install base deps
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - software-properties-common
+        state: present
+        update_cache: yes
+
+    - name: Load kernel modules required by Kubernetes
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/k8s.conf
+        content: |
+          overlay
+          br_netfilter
+      notify: Reload modules
+
+    - name: Set sysctl for Kubernetes networking
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-kubernetes-cri.conf
+        content: |
+          net.bridge.bridge-nf-call-iptables  = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.ipv4.ip_forward                 = 1
+      notify: Apply sysctl
+
+    - name: Install containerd (Ubuntu repo or Docker repo)
+      block:
+        - name: (Option A) Install containerd from Ubuntu repo
+          ansible.builtin.apt:
+            name: containerd
+            state: present
+          when: not use_docker_repo_for_containerd
+
+        - name: (Option B) Install containerd.io from Docker repo
+          when: use_docker_repo_for_containerd
+          block:
+            - ansible.builtin.shell: |
+                set -e
+                install -m 0755 -d /etc/apt/keyrings
+                curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+                chmod a+r /etc/apt/keyrings/docker.gpg
+                echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list
+              args: { executable: /bin/bash }
+            - ansible.builtin.apt:
+                update_cache: yes
+            - ansible.builtin.apt:
+                name: containerd.io
+                state: present
+
+    - name: Generate default containerd config if missing
+      ansible.builtin.shell: |
+        [ -f /etc/containerd/config.toml ] || (mkdir -p /etc/containerd && containerd config default > /etc/containerd/config.toml)
+      args: { executable: /bin/bash }
+
+    - name: Ensure containerd uses systemd cgroup
+      ansible.builtin.replace:
+        path: /etc/containerd/config.toml
+        regexp: 'SystemdCgroup\s*=\s*false'
+        replace: 'SystemdCgroup = true'
+
+    - name: Restart & enable containerd
+      ansible.builtin.systemd:
+        name: containerd
+        enabled: true
+        state: restarted
+
+    - name: Add Kubernetes apt repo key (pkgs.k8s.io)
+      ansible.builtin.shell: |
+        set -e
+        install -m 0755 -d /etc/apt/keyrings
+        curl -fsSL {{ kubernetes_repo_release_key }} | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+        chmod a+r /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+      args: { executable: /bin/bash }
+
+    - name: Add Kubernetes apt repo list
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/kubernetes.list
+        content: "{{ kubernetes_repo_list_line }}\n"
+
+    - name: Install kubelet, kubeadm, kubectl
+      ansible.builtin.apt:
+        update_cache: yes
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+
+    - name: Hold Kubernetes packages
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - kubelet
+        - kubeadm
+        - kubectl
+
+  handlers:
+    - name: Reload modules
+      become: true
+      ansible.builtin.shell: |
+        modprobe overlay
+        modprobe br_netfilter
+
+    - name: Apply sysctl
+      become: true
+      ansible.builtin.shell: sysctl --system
+
+
+- name: Initialize control plane (master)
+  hosts: master
+  become: true
+  tasks:
+    - name: kubeadm init
+      ansible.builtin.command: >
+        kubeadm init
+        --pod-network-cidr {{ pod_network_cidr }}
+        --cri-socket unix:///run/containerd/containerd.sock
+      args:
+        creates: /etc/kubernetes/admin.conf
+
+    - name: Create kubeconfig dir for regular user
+      ansible.builtin.file:
+        path: /home/{{ ansible_user }}/.kube
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0700"
+
+    - name: Copy admin.conf to user kubeconfig
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /home/{{ ansible_user }}/.kube/config
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0600"
+        remote_src: true
+
+    - name: Get join command for workers
+      ansible.builtin.command: kubeadm token create --print-join-command
+      register: join_cmd_raw
+
+    - name: Save join command to fact (with cri-socket)
+      ansible.builtin.set_fact:
+        worker_join_cmd: "{{ join_cmd_raw.stdout }} --cri-socket unix:///run/containerd/containerd.sock"
+
+
+- name: Join worker nodes
+  hosts: workers
+  become: true
+  vars:
+    # pull the fact from master via hostvars
+    worker_join_cmd_all: "{{ hostvars[groups['master'][0]].worker_join_cmd }}"
+  tasks:
+    - name: Join this worker to the cluster
+      ansible.builtin.command: "{{ worker_join_cmd_all }}"
+      args:
+        creates: /etc/kubernetes/kubelet.conf
+
+
+- name: Install Calico CNI and wait for readiness
+  hosts: master
+  become: true
+  vars:
+    calico_manifest: "https://raw.githubusercontent.com/projectcalico/calico/v3.27.2/manifests/calico.yaml"
+  tasks:
+    - name: Apply Calico manifest
+      ansible.builtin.command: "kubectl apply -f {{ calico_manifest }}"
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+
+    - name: Wait for nodes to be Ready
+      ansible.builtin.shell: |
+        set -e
+        export KUBECONFIG=/etc/kubernetes/admin.conf
+        for i in $(seq 1 60); do
+          ready=$(kubectl get nodes --no-headers | awk '{print $2}' | grep -c 'Ready')
+          total=$(kubectl get nodes --no-headers | wc -l)
+          if [ "$ready" -eq "$total" ] && [ "$total" -ge 3 ]; then
+            echo "All nodes Ready"
+            exit 0
+          fi
+          sleep 10
+        done
+        echo "Timeout: not all nodes Ready" >&2
+        exit 1
+      args: { executable: /bin/bash }
+
+    - name: Fetch kubeconfig to Ansible control machine
+      ansible.builtin.fetch:
+        src: /etc/kubernetes/admin.conf
+        dest: ./admin.conf
+        flat: yes
